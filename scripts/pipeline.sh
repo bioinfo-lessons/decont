@@ -1,39 +1,86 @@
-#Download all the files specified in data/filenames
-for url in $(<list_of_urls>) #TODO
-do
-    bash scripts/download.sh $url data
-done
+#!/bin/bash
+set -e  # Stop execution if any command fails
 
-# Download the contaminants fasta file, uncompress it, and
-# filter to remove all small nuclear RNAs
-bash scripts/download.sh <contaminants_url> res yes #TODO
+(1) Create necessary directories
+mkdir -p data log log/cutadapt out/merged out/trimmed out/star res
 
-# Index the contaminants file
+(2) Download sample FASTQ files
+echo "Downloading sample FASTQs..."
+while read -r url; do
+    file=$(basename "$url")
+    if [ -f data/"$file" ]; then
+        echo "$file already exists, skipping"
+    else
+        wget -P data "$url"
+        # Optional: MD5 check
+        if [ -f "$url.md5" ]; then
+            md5sum -c "$url.md5"
+        fi
+    fi
+done < data/urls
+
+(3) Download contaminants database
+contaminants_url="https://bioinformatics.cnio.es/data/courses/decont/contaminants.fasta.gz"
+if [ ! -f res/contaminants.fasta.gz ]; then
+    echo "Downloading contaminants database..."
+    wget -P res "$contaminants_url"
+fi
+
+(4) Remove small nuclear RNAs from contaminants (snRNA)
+if [ ! -f res/contaminants.fasta ]; then
+    gunzip -c res/contaminants.fasta.gz | \
+    seqkit grep -v -p "small nuclear" > res/contaminants.fasta
+fi
+
+(5) Index contaminants database using STAR
 bash scripts/index.sh res/contaminants.fasta res/contaminants_idx
 
-# Merge the samples into a single file
-for sid in $(<list_of_sample_ids>) #TODO
-do
-    bash scripts/merge_fastqs.sh data out/merged $sid
+(6) Detect sample IDs automatically
+SAMPLES=$(ls data/*.fastq.gz | sed 's/.*\///' | cut -d- -f1 | sort | uniq)
+echo "Detected samples: $SAMPLES"
+
+(7) Merge technical replicates
+for sid in $SAMPLES; do
+    bash scripts/merge_fastqs.sh data out/merged "$sid"
 done
 
-# TODO: run cutadapt for all merged files
-# cutadapt -m 18 -a TGGAATTCTCGGGTGCCAAGG --discard-untrimmed \
-#     -o <trimmed_file> <input_file> > <log_file>
+(8) Initialize pipeline log
+pipeline_log="log/pipeline.log"
+echo "Pipeline run: $(date)" > "$pipeline_log"
 
-# TODO: run STAR for all trimmed files
-for fname in out/trimmed/*.fastq.gz
-do
-    # you will need to obtain the sample ID from the filename
-    sid=#TODO
-    # mkdir -p out/star/$sid
-    # STAR --runThreadN 4 --genomeDir res/contaminants_idx \
-    #    --outReadsUnmapped Fastx --readFilesIn <input_file> \
-    #    --readFilesCommand gunzip -c --outFileNamePrefix <output_directory>
-done 
+(9) Trim adapters with cutadapt
+for sid in $SAMPLES; do
+    trimmed_file="out/trimmed/${sid}.trimmed.fastq.gz"
+    if [ -f "$trimmed_file" ]; then
+        echo "$sid already trimmed, skipping" >> "$pipeline_log"
+        continue
+    fi
 
-# TODO: create a log file containing information from cutadapt and star logs
-# (this should be a single log file, and information should be *appended* to it on each run)
-# - cutadapt: Reads with adapters and total basepairs
-# - star: Percentages of uniquely mapped reads, reads mapped to multiple loci, and to too many loci
-# tip: use grep to filter the lines you're interested in
+    cutadapt -m 18 -a TGGAATTCTCGGGTGCCAAGG --discard-untrimmed \
+        -o "$trimmed_file" out/merged/${sid}.fastq.gz \
+        > log/cutadapt/${sid}.log
+
+    echo "Cutadapt summary for $sid" >> "$pipeline_log"
+    grep "Total reads processed" log/cutadapt/${sid}.log >> "$pipeline_log"
+    grep "Reads with adapters" log/cutadapt/${sid}.log >> "$pipeline_log"
+done
+
+(10) STAR alignment to remove contaminant reads
+for trimmed_file in out/trimmed/*.fastq.gz; do
+    sid=$(basename "$trimmed_file" .trimmed.fastq.gz)
+    star_out="out/star/$sid"
+    mkdir -p "$star_out"
+
+    STAR --runThreadN 4 --genomeDir res/contaminants_idx \
+        --outReadsUnmapped Fastx --readFilesIn "$trimmed_file" \
+        --readFilesCommand gunzip -c \
+        --outFileNamePrefix "$star_out/" \
+        > "$star_out/STAR.log"
+
+    echo "STAR summary for $sid" >> "$pipeline_log"
+    grep "Uniquely mapped reads %" "$star_out/Log.final.out" >> "$pipeline_log"
+    grep "Reads mapped to multiple loci %" "$star_out/Log.final.out" >> "$pipeline_log"
+done
+
+(11) Pipeline finished
+echo "Pipeline finished successfully!" >> "$pipeline_log"
